@@ -4,6 +4,162 @@
 > [!WARNING]
 > **Early preview.** LocalRouter is new and under active development: expect bugs and breaking changes. Please [open an issue](https://github.com/jayleaton/localrouter/issues) if something doesn't work.
 
+**This repository is the [SMF Works](https://github.com/smfworks) port of [LocalRouter](https://github.com/jayleaton/localrouter) for AMD Strix Halo (Ryzen AI Max+ 395 / Radeon 8060S, `gfx1151`).** One Zig daemon on the APU serves chat, speech, and transcription over a loopback OpenAI-compatible API and MCP. Image and video on this port go through ComfyUI. The profile is a preview.
+
+**Start here:** [Run it on AMD Strix Halo](#run-it-on-amd-strix-halo).
+
+The rest of this page is upstream's README, kept intact. It describes the NVIDIA DGX Spark and Apple Silicon installs. Do not run `tools/install/bootstrap.sh --profile jarvis-gb10` on Strix Halo: that profile's chat and Drama 3 engines are GB10 builds, and their qualification refuses other GPUs. Upstream's hardware section says no other profile is tested; the Strix Halo profile lives on the branch named below, not on this fork's `main`.
+
+## Run it on AMD Strix Halo
+
+A preview install of this fork on an AMD Ryzen AI Max+ 395 with a Radeon 8060S (Strix Halo, `gfx1151`), Linux, and ROCm. Every command, model, port, and version below is taken from `amd-split/5-minimax-workflows` at [`7f9f28a`](https://github.com/smfworks/localrouter/commit/7f9f28a842a1907cd841eca3f2dfeb35a4d3c363) (`deploy/strix-halo/`, `deploy/profiles/strix-halo-gfx1151.json`, `tools/gufo/`, `tools/speech/whisper/rocm/`). This fork's default branch does not contain those files. Check out that commit before you run anything in this section.
+
+**Tested machine** (recorded in the profile and in [deploy/strix-halo/README.md](https://github.com/smfworks/localrouter/blob/7f9f28a842a1907cd841eca3f2dfeb35a4d3c363/deploy/strix-halo/README.md), 2026-11-15): Ryzen AI Max+ 395 / Radeon 8060S, 128 GB LPDDR5X, `amdgpu.gttsize=98304` (96 GiB GTT), kernel 7.2, ROCm 7.2.4, Podman 6.1 with runc, Omarchy 4.5.0, `x86_64`. Other AMD GPUs and other ROCm releases are not what that profile was measured on.
+
+**Upstream pull requests** against [jayleaton/localrouter](https://github.com/jayleaton/localrouter), as of 4 Dec 2026. [#153](https://github.com/jayleaton/localrouter/pull/153) (AMD detection) and [#154](https://github.com/jayleaton/localrouter/pull/154) (the OpenAI-compatible audio worker) are merged. [#156](https://github.com/jayleaton/localrouter/pull/156) (the ComfyUI worker) is merged. [#155](https://github.com/jayleaton/localrouter/pull/155) (the Strix deployment) and [#157](https://github.com/jayleaton/localrouter/pull/157) (MiniMax workflows) are closed without a merge commit. Upstream `main` has a shorter `deploy/strix-halo` that does not install the MiniMax tools. Use the commit above for the recipe here.
+
+### Prerequisites
+
+The profile's `prereqs` are what `tools/install/doctor.sh` checks. The installer never changes kernel parameters, firmware, or the bootloader.
+
+| Check | What the profile requires | Fix recorded in the profile |
+| --- | --- | --- |
+| Commands | `jq`, `curl`, `git`, `tar`, `xz`, `sha256sum`, `python3`, `podman`, `systemd-run` | the distribution's packages (Arch/Omarchy: `sudo pacman -S jq curl git tar xz python podman`) |
+| Python | `/usr/bin/python3` 3.11 or newer | install Python 3.11 or newer |
+| GPU | `rocminfo` lists a `gfx1151` agent; ROCm 7.2 or newer | install ROCm 7.2 or newer (`rocminfo`, the HIP runtime); add yourself to `video` and `render`, then log in again |
+| Devices | `/dev/kfd` and `/dev/dri/renderD*` usable by this user | `sudo usermod -aG video,render $(id -un)`, then log in again |
+| GTT | a pool of 90 GiB or more | a host setting: `amdgpu.gttsize=98304 ttm.pages_limit=25165824` on the kernel command line, then reboot. The installer does not do this |
+| Podman | rootless Podman can run a container | `podman run --rm docker.io/library/alpine true` |
+| Session | a systemd user session | log in through ssh or a desktop session |
+| Network | HTTPS to huggingface.co, github.com, ghcr.io, ziglang.org, and also download.pytorch.org and pypi.org | outbound HTTPS to those hosts |
+
+`tools/install/doctor.sh` prints `== box:` from `hw_summary` (the marketing name and `gfx` target come from `rocminfo`) and, on an AMD GPU, `GTT in use`. The profile's hardware block requires `gfx1151` and at least 90 GiB of GTT. `hw_gtt` reads `mem_info_gtt_total` on the AMD card. If memory is short, the doctor's warning names `mem_info_gtt_used`, `podman ps`, and `rocm-smi --showpids`.
+
+### Install
+
+`tools/install/bootstrap.sh` reads `deploy/profiles/strix-halo-gfx1151.json` and runs each step. `doctor.sh` and `bootstrap.sh` default `--prefix` to `$HOME/jarvis` and `--unit` to `localrouter-jarvis`. `deploy/strix-halo/env.sh` defaults `J` to `$HOME/localrouter-amd` and `UNIT` to `localrouter-amd`. Pass the same prefix and unit on every doctor and bootstrap command so the service and the files land in one place.
+
+```bash
+git clone https://github.com/smfworks/localrouter.git
+cd localrouter
+git checkout 7f9f28a842a1907cd841eca3f2dfeb35a4d3c363
+```
+
+```bash
+tools/install/doctor.sh --profile strix-halo-gfx1151 \
+  --prefix "$HOME/localrouter-amd" --unit localrouter-amd
+tools/install/bootstrap.sh --profile strix-halo-gfx1151 \
+  --prefix "$HOME/localrouter-amd" --unit localrouter-amd --dry-run
+```
+
+`--dry-run` changes nothing. It prints each step, the download and disk the remaining steps need (the profile's `disk_margin_gib` is 30), the memory of the models, each prerequisite as `ok` or `MISSING` with a `fix:`, and a **needs acceptance** list. The only model that needs acceptance is `minimax` (MiniMax H3 and MiniMax H3-Image). Read that list, including the licence links, before you add `--accept`. Without `--accept`, the run stops at the MiniMax steps.
+
+Host steps the manifest runs, in order: Zig 0.17.0, uv 0.13.4, `zig build -Doptimize=ReleaseSafe` (no `-Dnvcc`: the CUDA engines build with empty kernel images), pull of the Gufo image pinned in `tools/gufo/IMAGE` (`ghcr.io/gufo-org/toolboxes/gufo-runtime:0.34.0` at `sha256:49b1fce4…`, ROCm 10.1 inside the image), then `gufo diagnose` (a GPU step; `--no-gpu` skips it).
+
+```bash
+tools/install/bootstrap.sh --profile strix-halo-gfx1151 \
+  --prefix "$HOME/localrouter-amd" --unit localrouter-amd --accept
+```
+
+To install everything except MiniMax, leave `minimax` out and do not pass `--accept`:
+
+```bash
+tools/install/bootstrap.sh --profile strix-halo-gfx1151 \
+  --prefix "$HOME/localrouter-amd" --unit localrouter-amd \
+  --models chat,chat-q3,tts,stt,whisper
+```
+
+A step that is already done prints `ok <id> (done)` and is skipped. On failure it prints `FAILED <id>`, the last 15 lines of the log path it just printed (under `$HOME/localrouter-amd/install/logs/`), `next:` set to that step's `fix`, and the same command to run again. It resumes at the failed step.
+
+### Model and runtime choices
+
+Profile status: `preview`. Keys are what `--models` takes.
+
+| Key | Tool | Runtime | Port | Memory the profile books |
+| --- | --- | --- | --- | --- |
+| `chat` | `qwen3.8-flash-next` (default chat) | Gufo `serve llm` in rootless Podman, UD-Q4_K_XL + MTP, context 32768 | `127.0.0.1:8081` | 88 GiB GTT |
+| `chat-q3` | `qwen3.8-flash-next-q3` (the voice loop's chat) | llama.cpp `llama-server`, Unsloth fork `b12347-mix-241a0f3`, Vulkan, UD-Q3_K_XL + MTP | `127.0.0.1:8080` | 62 GiB GTT |
+| `tts` | `qwen3-tts-customvoice` | Gufo `serve tts` behind `tools/speech/openai_audio`. Nine voices, 24 kHz. Default voice `serena` | `127.0.0.1:8091` | 6.5 GiB GTT |
+| `stt` | `qwen3-asr` (default transcription) | Gufo `serve asr` behind `tools/speech/openai_audio` | `127.0.0.1:8092` | 5.5 GiB GTT |
+| `whisper` | `whisper-large-v3-turbo` | `tools/speech/whisper/worker.py` in the ROCm venv (Python 3.12, torch `2.13.0+rocm7.2`, transformers 5.19.0, FP16, `device` stays `cuda` because that is the HIP device) | none (in-process worker) | 2.5 GiB resident |
+| `minimax` | `minimax-h3` and `minimax-h3-image` | ComfyUI `e9afbcc` and ComfyUI-GGUF `6ea2651`, Python 3.13, PyTorch `2.14.1+rocm7.2` from `deploy/strix-halo/comfyui/requirements-rocm7.2.txt` | video `127.0.0.1:8188`, image `127.0.0.1:8189` | the whole GTT budget |
+
+The daemon listens on `127.0.0.1:8190`. Q3 + TTS + ASR fit the 96 GiB GTT pool together, so the voice loop uses the Q3 chat tool. Q4 + TTS + ASR do not: a `/v1` chat on the Q4 model unloads the speech models, and the voice loop swaps back. Each MiniMax tool is booked at the whole budget (`H3_RESIDENT=budget`), so a MiniMax request unloads every other model first. Weights are pinned by commit, size, and sha256 (`deploy/strix-halo/pins/*.json`). The Whisper venv is pinned by `tools/speech/whisper/rocm/uv.lock`.
+
+`budget_bytes` is the GTT pool less 2 GiB. A GPU allocation past GTT fails even when `MemAvailable` has room.
+
+MiniMax licences grant nothing in the United States, the European Union, the United Kingdom, or South Korea. The profile's `accept` text points at the [H3](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) and [H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE) licences. LocalRouter shows the licence and enforces nothing.
+
+Not in this profile: the compiled-in Qwen-Image, MiniMax H3, and Kandinsky-6 engines (CUDA kernels), and Drama 3 (GB10 and Metal builds only). H3's last frame and H3-Image prompt expansion are not wired. Image to video on gfx1151 crashes in ComfyUI's vision-tower Conv3d unless the tool env sets `LOCALROUTER_CONV3D_PATCHIFY=rocm`. That switch is off by default: the matrix-product stand-in is not bit-exact with PyTorch, and no GPU baseline has been accepted.
+
+### Config
+
+`deploy/strix-halo/start.sh` runs `render.sh`, which writes `$J/deploy/config.json` from `deploy/strix-halo/config.json.in` and the variables in `env.sh`. A site file overrides any of them:
+
+```bash
+SITE=path/to/site.env deploy/strix-halo/start.sh
+```
+
+The site file is sourced after `env.sh`. Defaults when you do not set them: `J=$HOME/localrouter-amd`, `PORT=8190`, `UNIT=localrouter-amd`, `CHAT_DEFAULT=qwen3.8-flash-next`, `VOICE_CHAT=qwen3.8-flash-next-q3`, `STT_DEFAULT=qwen3-asr`, `VOICE=serena`. `render.sh` sets `budget_bytes` from the live GTT pool minus `GTT_MARGIN_BYTES` (2 GiB) unless `BUDGET_BYTES` is already set.
+
+### Start and stop
+
+Bootstrap's last step is `render.sh` then `start.sh`. After that, from the same checkout:
+
+```bash
+deploy/strix-halo/start.sh     # refuses if localrouter-amd is already active
+deploy/strix-halo/status.sh    # unit, /health, each tool's state, lr-gufo-* containers, GTT
+deploy/strix-halo/stop.sh      # stop the user unit, then any leftover lr-gufo-* containers
+```
+
+`start.sh` runs a transient systemd user unit (`systemd-run --user --unit=localrouter-amd`). It does not install a unit file and does not use sudo. The doctor says this unit is not started at boot: run `deploy/strix-halo/start.sh` again after a reboot. Logs: `journalctl --user -u localrouter-amd`. The daemon is `zig-out/bin/localrouter serve --config "$J/deploy/config.json" --host 127.0.0.1 --port 8190`. There is no API key. It binds loopback only.
+
+### Verify
+
+```bash
+curl -fsS http://127.0.0.1:8190/health
+deploy/strix-halo/status.sh
+tools/install/doctor.sh --profile strix-halo-gfx1151 \
+  --prefix "$HOME/localrouter-amd" --unit localrouter-amd
+```
+
+`/health` answers, `status.sh` prints `health: ok`, and the doctor ends with nothing missing.
+
+The profile's smoke, which the 2026-11-15 note says passed (warm turns, first audio 1217 ms and 1376 ms):
+
+```bash
+python3 -I tools/spark/jarvis/voice_e2e.py --smoke --skip-barge --leak-probe 0 \
+  --url http://127.0.0.1:8190 --out "$HOME/localrouter-amd/smoke" \
+  --tts qwen3-tts-customvoice --stt qwen3-asr --chat qwen3.8-flash-next-q3
+```
+
+Measured the same day on the tested machine, from `deploy/strix-halo/README.md`: chat on `qwen3.8-flash-next`, cold load 17.5 s, 56 tokens in 1.69 s; speech, first audio 226 ms; Qwen3-ASR 2.4 s cold and 0.58 s warm on a 5.9 s clip; Whisper ROCm 9.8 s cold and 0.52 s warm. With MiniMax installed, the same page records a 1024×1024 image at 47.4 s, a 512×288 2 s video with audio at 56.0 s, a masked edit at 104–111 s, and a whole-scene edit at 384 s.
+
+### Troubleshooting
+
+| What you see | What the scripts and the profile say to do |
+| --- | --- |
+| `start.sh: no …/zig-out/bin/localrouter` | From the checkout: `zig build -Doptimize=ReleaseSafe` (the profile's build step uses `$J/bin/zig`). Do not pass `-Dnvcc`. |
+| `start.sh: localrouter-amd is already running` | `deploy/strix-halo/stop.sh`, then start again. |
+| `start.sh: no /health after 60 s` | `journalctl --user -u localrouter-amd -n 50`. |
+| `doctor.sh` prints `MISSING` | Run the `fix:` line it prints, then the doctor again. A `sudo` fix needs your agreement. |
+| `STOP … needs the user's acceptance` | The dry-run listed MiniMax licences. Re-run with `--accept`, or drop `minimax` from `--models`. |
+| `gufo diagnose` fails | The profile's fix is the `gpu-devices` and `gtt` prerequisites. The image must be the digest in `tools/gufo/IMAGE`. |
+| Image to video crashes inside ComfyUI on this GPU | Expected while `LOCALROUTER_CONV3D_PATCHIFY` is unset. The deploy README describes the opt-in `rocm` switch and why it is off. |
+| A MiniMax job cannot fit beside the voice models | Those tools are booked at the whole GTT budget, so the other models unload first. If GTT is under 90 GiB the profile's `gtt` check fails before install. |
+| Doctor looks at `$HOME/jarvis` and the service is under `$HOME/localrouter-amd` | Pass `--prefix "$HOME/localrouter-amd" --unit localrouter-amd`. |
+
+### Known limits
+
+- This fork's `main` does not contain the profile or `deploy/strix-halo/`. The recipe is the one commit above.
+- Drama 3, the CUDA image and video engines, and Kandinsky-6 are not part of `strix-halo-gfx1151`.
+- The Conv3d image-to-video workaround is off, and no GPU baseline has been accepted for it.
+- H3 last frame and H3-Image prompt expansion are not wired.
+- The Strix deploy kit does not set up `tailscale serve`. The daemon listens on `127.0.0.1:8190` only.
+- The draft admission change on `cursor/scheduler-loading-pin-3de7` is not in `7f9f28a`.
+
+## Upstream README
+
 **LocalRouter turns one NVIDIA DGX Spark into a full-duplex "Jarvis" box.** You talk to it and it talks back. You can
 interrupt it mid-sentence, and it can make a picture or a video while you talk. Everything runs on the box:
 
